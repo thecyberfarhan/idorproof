@@ -27,6 +27,12 @@ The thing that makes idorproof different from a basic IDOR script, and the part 
 - **Two independent ways to confirm**, so numeric-only leaks are not missed: a per-user data fingerprint (the victim's email, name, record text that the other user does not have), and a direct comparison against the victim's own captured object (which catches a leaked card number or amount that a fingerprint would skip). Echoed ids are excluded from both, so the object id coming back in the response never causes a false positive.
 - **Scriptable and CI-friendly.** It is a command-line tool with a JSON report and a configurable exit code, so it can run in a pipeline, not only in a GUI.
 
+## Requirements
+
+- Python 3.9 or newer
+- No third-party packages, standard library only
+- Two accounts on the app you are testing, and a HAR capture from each
+
 ## Install
 
 ```bash
@@ -49,6 +55,8 @@ idorproof --a alice.har --b bob.har --label-a alice --label-b bob
 It replays the requests live, so point it at the same environment the captures came from (or use `--target http://localhost:8099` to send them somewhere else).
 
 Exports straight from Chrome, Firefox or Burp work as they are: static files, CORS preflights, analytics and other third-party hosts, HTTP/2 pseudo-headers and cache headers are dropped, and base64-encoded bodies are decoded. Cookie sessions and bearer tokens both work.
+
+## Options
 
 | Option | What it does |
 |---|---|
@@ -96,7 +104,7 @@ python3 testbed/capture.py http://127.0.0.1:8099 tok-bob   bob.har   /api/accoun
 idorproof --a alice.har --b bob.har --label-a alice --label-b bob
 ```
 
-## Scope and responsible use
+## Responsible use
 
 idorproof only replays requests you supply, from accounts you control, against a target you choose. Run it only against systems you own or are explicitly authorized to test. It is a testing tool for finding your own authorization bugs before someone else does.
 
