@@ -15,6 +15,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKENS = {"tok-alice": 1, "tok-bob": 2}
+SESSIONS = {"sess-alice": 1, "sess-bob": 2}   # cookie sessions, the way most web apps log you in
+DELETED = []                                  # every DELETE that reached the server, so tests can prove none did
 
 USERS = {
     1: {"id": 1, "email": "alice@corp.test", "full_name": "Alice Anderson", "phone": "555-0101"},
@@ -38,7 +40,13 @@ class Handler(BaseHTTPRequestHandler):
     def _auth(self):
         hdr = self.headers.get("Authorization", "")
         tok = hdr[7:] if hdr.startswith("Bearer ") else ""
-        return TOKENS.get(tok)
+        if tok in TOKENS:
+            return TOKENS[tok]
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "session" and value in SESSIONS:
+                return SESSIONS[value]
+        return None
 
     def _send(self, code, obj):
         body = json.dumps(obj).encode()
@@ -50,9 +58,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         uid = self._auth()
+        parts = [p for p in self.path.split("?")[0].split("/") if p]
+
+        # GET /api/shared/<id>  -> BROKEN TWICE: no login needed and no ownership check
+        if len(parts) == 3 and parts[:2] == ["api", "shared"]:
+            nid = int(parts[2]) if parts[2].isdigit() else None
+            if nid in NOTES:
+                return self._send(200, NOTES[nid])
+            return self._send(404, {"error": "not found"})
+
         if uid is None:
             return self._send(401, {"error": "unauthorized"})
-        parts = [p for p in self.path.split("?")[0].split("/") if p]
+
+        # GET /api/messages/<id>  -> CORRECT, but answers 200 with an error body (a common API style)
+        if len(parts) == 3 and parts[:2] == ["api", "messages"]:
+            mid = int(parts[2]) if parts[2].isdigit() else None
+            if mid != uid * 100:
+                return self._send(200, {"error": "Forbidden: not your message"})
+            return self._send(200, {"id": mid, "owner": uid, "text": f"private message for user {uid}"})
 
         # GET /api/account  -> your own account (baseline, used for fingerprinting)
         if parts == ["api", "account"]:
@@ -94,6 +117,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"owner": uid, "theme": "dark", "secret_pin": f"PIN-{uid}"})
 
         return self._send(404, {"error": "no such route"})
+
+
+    def do_DELETE(self):
+        uid = self._auth()
+        if uid is None:
+            return self._send(401, {"error": "unauthorized"})
+        DELETED.append(self.path)
+        return self._send(200, {"deleted": self.path})
 
 
 def main():

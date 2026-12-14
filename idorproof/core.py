@@ -6,31 +6,47 @@ PROVE that, not guess it.
 
 How it works:
   1. Read two captures (HAR), one per logged-in user (the "owner" of their data).
+     Browser noise is dropped: static assets, other hosts, preflights, HTTP/2
+     pseudo-headers. base64-encoded bodies are decoded.
   2. Group requests into endpoint templates, e.g. GET /api/users/{id}/profile,
      by replacing id-like path segments and query values with {id}.
   3. Build a data fingerprint per user: the identifying leaf values from their own
      responses (their email, name, record contents), minus the other user's values
      and minus the id tokens themselves, so echoed ids never cause a false hit.
-  4. Replay one user's request with the OTHER user's id, using the first user's
-     own session. Then classify the response:
+  4. Check each session still works by replaying the user's own request unchanged.
+     A dead session is reported as such, never as "blocked".
+  5. Replay one user's request with the OTHER user's id, using the first user's
+     own session (and optionally with no credentials at all). Then classify:
        CONFIRMED  the victim's fingerprint leaked into the attacker's response
                   (we print the exact field that leaked as evidence)
        SUSPECTED  access was granted (2xx) but no victim data was proven to leak
-       BLOCKED    the server denied it (401/403/404) -> authorization worked
+       BLOCKED    the server denied it (401/403/404, or a 2xx "forbidden" body)
+       ERROR      the request itself failed, so nothing was learned
 No status-code or response-length guessing: a finding is CONFIRMED only with the
-leaked value in hand.
+leaked value in hand. Only GET and HEAD are replayed unless writes are allowed.
 """
+import base64
+import collections
+import http.client
 import json
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
-# headers we never replay verbatim (recomputed or connection-scoped)
-SKIP_HEADERS = {"content-length", "host", "connection", "accept-encoding", "transfer-encoding"}
+# headers we never replay verbatim (recomputed, connection-scoped, or they turn answers into 304s)
+SKIP_HEADERS = {"content-length", "host", "connection", "accept-encoding", "transfer-encoding", "keep-alive",
+                "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "upgrade", "te", "proxy-connection"}
+# headers that carry the session; stripped for the anonymous replay
+AUTH_HEADER_RE = re.compile(r"^(authorization|cookie|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|token|x-session-id)$", re.I)
+SAFE_METHODS = {"GET", "HEAD"}
+STATIC_EXT = re.compile(r"\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot|mp4|webm|mp3|pdf|txt)$", re.I)
+STATIC_MIME = ("image/", "font/", "text/css", "javascript", "video/", "audio/")
+DENY_TEXT = re.compile(r"forbidden|not\s+allowed|unauthori[sz]ed|access\s+denied|permission|not\s+permitted|not\s+your", re.I)
 
 
 def id_like(value):
@@ -54,20 +70,53 @@ class Req:
         self.resp_text = resp_text    # str (captured response body)
 
 
-def parse_har(path):
-    """Read a HAR file into Req objects. Only GET/typical REST entries are used."""
+def _body_text(content):
+    text = content.get("text") or ""
+    if content.get("encoding") == "base64" and text:
+        try:
+            return base64.b64decode(text).decode("utf-8", "replace")
+        except (ValueError, TypeError):
+            return ""
+    return text
+
+
+def _is_noise(rq, rs, url):
+    path = urlsplit(url).path
+    mime = ((rs.get("content") or {}).get("mimeType") or "").lower()
+    return (rq.get("method", "GET").upper() == "OPTIONS" or not rs.get("status")
+            or STATIC_EXT.search(path) is not None or any(m in mime for m in STATIC_MIME))
+
+
+def parse_har(path, scope=None):
+    """Read a HAR file into Req objects.
+
+    Drops what a browser export is full of and idorproof cannot use: static assets, CORS
+    preflights, failed entries, requests to other hosts (scope=host, or the capture's most
+    common host when scope is None), and HTTP/2 pseudo-headers like :authority."""
     with open(path, encoding="utf-8") as f:
         har = json.load(f)
-    reqs = []
-    for entry in har.get("log", {}).get("entries", []):
+    entries = har.get("log", {}).get("entries", []) if isinstance(har, dict) else []
+    rows = []
+    for entry in entries:
         rq, rs = entry.get("request", {}), entry.get("response", {})
         url = rq.get("url")
-        if not url:
+        if not url or not url.startswith(("http://", "https://")) or _is_noise(rq, rs, url):
             continue
-        headers = {h["name"]: h["value"] for h in rq.get("headers", []) if h.get("name")}
+        rows.append((rq, rs, url))
+    if not rows:
+        return []
+    hosts = collections.Counter(urlsplit(u).netloc.lower() for _, _, u in rows)
+    keep = (scope or hosts.most_common(1)[0][0]).lower()
+    keep = urlsplit(keep).netloc.lower() if "://" in keep else keep
+    reqs = []
+    for rq, rs, url in rows:
+        if urlsplit(url).netloc.lower() != keep:
+            continue
+        headers = {h["name"]: h["value"] for h in rq.get("headers", []) if h.get("name") and not h["name"].startswith(":")}
+        if not any(k.lower() == "cookie" for k in headers) and rq.get("cookies"):
+            headers["Cookie"] = "; ".join(f"{c['name']}={c.get('value', '')}" for c in rq["cookies"] if c.get("name"))
         body = (rq.get("postData") or {}).get("text")
-        resp_text = (rs.get("content") or {}).get("text") or ""
-        reqs.append(Req(rq.get("method", "GET"), url, headers, body, rs.get("status"), resp_text))
+        reqs.append(Req(rq.get("method", "GET"), url, headers, body, rs.get("status"), _body_text(rs.get("content") or {})))
     return reqs
 
 
@@ -159,7 +208,7 @@ def owned_ids(reqs):
 
 
 def object_index(reqs):
-    """{(template, pos, id): response_text} — what each user saw for each object
+    """{(template, pos, id): response_text}: what each user saw for each object
     they legitimately accessed. Used to confirm a leak by matching the replayed
     response against the victim's own captured object, even when the distinguishing
     value is numeric (a card number, an amount) that the fingerprint would skip."""
@@ -172,18 +221,40 @@ def object_index(reqs):
 
 
 # ----- sending --------------------------------------------------------------
+class Sender:
+    """Replays requests. Holds the options every request shares (proxy, TLS, delay)."""
+
+    def __init__(self, timeout=10, insecure=False, proxy=None, delay=0.0):
+        self.timeout, self.delay, self.sent = timeout, delay, 0
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        else:
+            handlers.append(urllib.request.ProxyHandler({}))
+        if insecure:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def __call__(self, req, url, strip_auth=False):
+        headers = {k: v for k, v in req.headers.items()
+                   if k.lower() not in SKIP_HEADERS and not (strip_auth and AUTH_HEADER_RE.match(k))}
+        data = req.body.encode() if req.body and req.method not in SAFE_METHODS else None
+        r = urllib.request.Request(url, data=data, headers=headers, method=req.method)
+        if self.delay and self.sent:
+            time.sleep(self.delay)
+        self.sent += 1
+        try:
+            with self.opener.open(r, timeout=self.timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+            return None, f"__error__ {e}"
+
+
 def send(req, url, timeout, insecure):
-    headers = {k: v for k, v in req.headers.items() if k.lower() not in SKIP_HEADERS}
-    data = req.body.encode() if req.body else None
-    r = urllib.request.Request(url, data=data, headers=headers, method=req.method)
-    ctx = ssl._create_unverified_context() if insecure else None
-    try:
-        with urllib.request.urlopen(r, timeout=timeout, context=ctx) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return None, f"__error__ {e}"
+    """Kept for compatibility with older callers."""
+    return Sender(timeout, insecure)(req, url)
 
 
 # ----- audit ----------------------------------------------------------------
@@ -194,6 +265,17 @@ def retarget(url, target):
     return urlunsplit((t.scheme or s.scheme, t.netloc or s.netloc, s.path, s.query, s.fragment))
 
 
+def _soft_denied(resp_text):
+    """A 2xx whose body is just an error message ('forbidden', 'not allowed')."""
+    try:
+        obj = json.loads(resp_text)
+    except (ValueError, TypeError):
+        return bool(resp_text) and len(resp_text) < 300 and bool(DENY_TEXT.search(resp_text))
+    if isinstance(obj, dict) and obj and set(k.lower() for k in obj) <= {"error", "errors", "message", "detail", "status", "code", "success", "ok"}:
+        return bool(DENY_TEXT.search(json.dumps(obj)))
+    return False
+
+
 def classify(status, resp_text, victim_fp, victim_obj=None, attacker_obj=None, vid=None, mine=None):
     """Return (verdict, evidence). Two independent ways to CONFIRM:
       1. fingerprint: a value that uniquely identifies the victim's data (their
@@ -201,7 +283,9 @@ def classify(status, resp_text, victim_fp, victim_obj=None, attacker_obj=None, v
       2. object match: the response carries values from the victim's OWN captured
          object that the attacker's own object does not have (catches numeric-only
          leaks like a card number), excluding the ids themselves."""
-    if status is None or status < 200 or status >= 300:
+    if status is None:
+        return "ERROR", []
+    if status < 200 or status >= 300:
         return "BLOCKED", []
     pairs = leaf_pairs(resp_text)
     resp_vals = {v for _, v in pairs}
@@ -213,7 +297,7 @@ def classify(status, resp_text, victim_fp, victim_obj=None, attacker_obj=None, v
         distinguishing = {v for v in (vobj - aobj) if len(v) >= 3 and v not in ids}
         leaked |= (resp_vals & distinguishing)
     if not leaked:
-        return "SUSPECTED", []
+        return ("BLOCKED" if _soft_denied(resp_text) else "SUSPECTED"), []
     seen, uniq = set(), []
     for k, v in pairs:
         if v in leaked and (k, v) not in seen:
@@ -221,16 +305,31 @@ def classify(status, resp_text, victim_fp, victim_obj=None, attacker_obj=None, v
     return "CONFIRMED", uniq[:4]
 
 
-def audit(cap_a, cap_b, label_a="A", label_b="B", target=None, timeout=10, insecure=False):
+ORDER = {"CONFIRMED": 0, "SUSPECTED": 1, "SESSION": 2, "ERROR": 3, "BLOCKED": 4}
+
+
+def audit(cap_a, cap_b, label_a="A", label_b="B", target=None, timeout=10, insecure=False,
+          allow_writes=False, check_unauth=False, proxy=None, delay=0.0, sender=None):
     """Run both directions and return a list of finding dicts."""
+    send_ = sender or Sender(timeout, insecure, proxy, delay)
     fp = {label_a: fingerprint(cap_a, cap_b), label_b: fingerprint(cap_b, cap_a)}
     owned = {label_a: owned_ids(cap_a), label_b: owned_ids(cap_b)}
     objs = {label_a: object_index(cap_a), label_b: object_index(cap_b)}
     caps = {label_a: cap_a, label_b: cap_b}
-    findings, done = [], set()
+    findings, done, baseline = [], set(), {}
+
+    def base_ok(attacker, r):
+        """Replay the attacker's own request unchanged: proves the session still works."""
+        key = (attacker, r.method, r.url)
+        if key not in baseline:
+            baseline[key] = send_(r, retarget(r.url, target))[0]
+        st = baseline[key]
+        return st is not None and 200 <= st < 300, st
 
     for attacker, victim in ((label_a, label_b), (label_b, label_a)):
         for r in caps[attacker]:
+            if r.method not in SAFE_METHODS and not allow_writes:
+                continue
             t = template(r.url)
             vowned = owned[victim].get(t, {})
             for pos in positions(r.url):
@@ -238,23 +337,33 @@ def audit(cap_a, cap_b, label_a="A", label_b="B", target=None, timeout=10, insec
                 for vid in sorted(vowned.get(pos, set())):
                     if str(vid) == str(mine):
                         continue
-                    url = retarget(with_id(r.url, pos, vid), target)
                     key = (attacker, r.method, t, pos, str(vid))
                     if key in done:
                         continue
                     done.add(key)
-                    status, body = send(r, url, timeout, insecure)
-                    verdict, evidence = classify(
-                        status, body, fp[victim],
-                        victim_obj=objs[victim].get((t, pos, vid)),
-                        attacker_obj=objs[attacker].get((t, pos, mine)),
-                        vid=vid, mine=mine)
-                    findings.append({
-                        "verdict": verdict, "attacker": attacker, "victim": victim,
-                        "method": r.method, "endpoint": t, "url": url,
-                        "tampered": {"where": pos[0], "to": str(vid), "from": str(mine)},
-                        "status": status, "evidence": evidence,
-                    })
-    order = {"CONFIRMED": 0, "SUSPECTED": 1, "BLOCKED": 2}
-    findings.sort(key=lambda f: (order[f["verdict"]], f["endpoint"]))
+                    url = retarget(with_id(r.url, pos, vid), target)
+                    common = {"attacker": attacker, "victim": victim, "method": r.method, "endpoint": t, "url": url,
+                              "tampered": {"where": pos[0], "to": str(vid), "from": str(mine)}}
+                    ok, st = base_ok(attacker, r)
+                    if not ok:
+                        findings.append({**common, "verdict": "SESSION" if st is not None else "ERROR", "status": st, "evidence": [],
+                                         "note": (f"{attacker}'s own request returned HTTP {st}: the session in the capture is expired or invalid, so this check proves nothing."
+                                                  if st is not None else f"{attacker}'s own request could not be sent: target unreachable.")})
+                        continue
+                    status, body = send_(r, url)
+                    verdict, evidence = classify(status, body, fp[victim], victim_obj=objs[victim].get((t, pos, vid)),
+                                                 attacker_obj=objs[attacker].get((t, pos, mine)), vid=vid, mine=mine)
+                    findings.append({**common, "verdict": verdict, "status": status, "evidence": evidence})
+                    if check_unauth and ("anon", r.method, t, pos, str(vid)) not in done:
+                        done.add(("anon", r.method, t, pos, str(vid)))
+                        status, body = send_(r, url, strip_auth=True)
+                        verdict, evidence = classify(status, body, fp[victim], victim_obj=objs[victim].get((t, pos, vid)),
+                                                     attacker_obj=None, vid=vid, mine=mine)
+                        findings.append({**common, "attacker": "anonymous", "verdict": verdict, "status": status, "evidence": evidence})
+    findings.sort(key=lambda f: (ORDER[f["verdict"]], f["endpoint"]))
     return findings
+
+
+def skipped_writes(cap_a, cap_b):
+    """Requests left out because they would change data."""
+    return sorted({f"{r.method} {template(r.url)}" for r in cap_a + cap_b if r.method not in SAFE_METHODS and positions(r.url)})

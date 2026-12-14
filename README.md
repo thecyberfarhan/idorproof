@@ -46,19 +46,42 @@ No third-party dependencies; the Python standard library is all it needs.
 idorproof --a alice.har --b bob.har --label-a alice --label-b bob
 ```
 
-It replays the requests live, so point it at the same environment the captures came from (or use `--target http://localhost:8099` to send them somewhere else). `--json findings.json` writes the full report; `--fail-on confirmed` (the default) makes it exit non-zero when a real bug is found, for CI.
+It replays the requests live, so point it at the same environment the captures came from (or use `--target http://localhost:8099` to send them somewhere else).
+
+Exports straight from Chrome, Firefox or Burp work as they are: static files, CORS preflights, analytics and other third-party hosts, HTTP/2 pseudo-headers and cache headers are dropped, and base64-encoded bodies are decoded. Cookie sessions and bearer tokens both work.
+
+| Option | What it does |
+|---|---|
+| `--unauth` | Also replay every object request with no credentials, to catch endpoints anyone can read |
+| `--include-writes` | Also replay POST/PUT/PATCH/DELETE. Off by default because a swapped id on a DELETE deletes someone's data; use it only on a disposable environment |
+| `--scope HOST` | Only use requests to this host (default: the host most requests in the capture go to) |
+| `--proxy URL` | Send replays through Burp or another proxy, e.g. `http://127.0.0.1:8080` |
+| `--delay SECONDS` | Pause between requests |
+| `--json FILE` / `--md FILE` | Full findings as JSON, or a Markdown report for a pentest appendix |
+| `--fail-on` | `confirmed` (default), `suspected` or `none`. Exit 1 means findings; exit 2 means nothing could be tested, for example because both sessions expired |
+
+Before swapping any ids, idorproof replays each user's own request unchanged. If that no longer works (the session in the capture expired), the check is reported as **not tested**, never as blocked, so an old capture can't produce a false all-clear.
 
 ## How it works
 
-1. Parse both HAR captures into requests.
+1. Parse both HAR captures into requests, keeping only the app's own API calls.
 2. Group requests into endpoint templates by blanking id-like path segments and query values, so `GET /api/users/1/profile` and `GET /api/users/2/profile` become one template.
 3. Build each user's data fingerprint and the set of object ids they legitimately used.
-4. For every template, replay one user's request with the other user's id, using the first user's session, in both directions.
-5. Classify each response: CONFIRMED if the victim's data leaked (with the field as evidence), SUSPECTED if access was granted without a provable leak, BLOCKED if denied.
+4. Replay each user's own request to prove their session still works.
+5. For every template, replay one user's request with the other user's id, using the first user's session, in both directions (and with no session at all if `--unauth` is set).
+6. Classify each response: CONFIRMED if the victim's data leaked (with the field as evidence), SUSPECTED if access was granted without a provable leak, BLOCKED if denied (including a 2xx whose body is just "forbidden"), NOT TESTED if the session was dead or the request failed.
 
 ## Testing
 
-A deliberately vulnerable API ships in `testbed/` with three broken endpoints and two correctly-scoped ones. The test suite stands it up, records two users, runs a full audit, and asserts that the broken endpoints are CONFIRMED, the scoped endpoints are never flagged, and every confirmation carries evidence. In other words it is tested for its false-positive rate, not just that it runs.
+A deliberately vulnerable API ships in `testbed/`: broken endpoints, correctly-scoped ones, one that answers `200 {"error": "Forbidden"}`, one anyone can read without logging in, cookie and bearer sessions, and a DELETE route that records every call. 18 tests run idorproof against it, including the captures people actually export:
+
+- a Chrome-style HAR with HTTP/2 pseudo-headers, cache headers, static files, a preflight, an analytics host and a DELETE
+- base64-encoded response bodies (Firefox and Burp exports)
+- expired sessions, which must be reported as not tested, and exit code 2 when nothing could be tested
+- write requests, which must never reach the server unless `--include-writes` is set
+- an unreachable target, which must be an error, not "blocked"
+
+The broken endpoints must be CONFIRMED with evidence and the scoped ones must never be flagged, so it is tested for its false-positive rate, not just that it runs.
 
 ```bash
 pip install pytest && python3 -m pytest
